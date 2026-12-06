@@ -30,7 +30,57 @@ var mtimeByPath = new Map();
 var fdTable = new Map();
 var nextFD = 100;
 var cwdPath = '/workspace';
-var outputBuf = '';
+// Text the runtime wrote to file descriptor 1 (stdout) or 2 (stderr) that
+// does not yet end a line, kept per stream.
+var outputBufs = { stdout: '', stderr: '' };
+
+// The version of the event envelope this worker reads. A runtime that
+// reports events (aerCapabilities) is asked for them with every request;
+// each piece of its output then arrives through aerEmitEvent with a type,
+// and the worker forwards it as an 'event' message. An older runtime writes
+// its output to the two descriptors, and the worker forwards those lines as
+// 'stdout' messages.
+var EVENTS_VERSION = 1;
+var runtimeEvents = 0;
+
+// The envelope version the loaded runtime emits, or 0 when it has no events.
+function runtimeEventsVersion() {
+	if (typeof self.aerCapabilities !== 'function') {
+		return 0;
+	}
+	try {
+		return Number(JSON.parse(self.aerCapabilities()).events) || 0;
+	} catch (_error) {
+		return 0;
+	}
+}
+
+// Returns the request to send to the runtime: with the fields that ask for
+// events when the runtime has them, unchanged otherwise.
+function requestWithEvents(request, id) {
+	if (!runtimeEvents) {
+		return request;
+	}
+	var copy = {};
+	Object.keys(request || {}).forEach(function (key) {
+		copy[key] = request[key];
+	});
+	copy.events = Math.min(EVENTS_VERSION, runtimeEvents);
+	copy.requestId = String(id);
+	return copy;
+}
+
+// Makes the runtime's events for request id reach the page, or removes the
+// callback when the runtime has no events.
+function forwardEvents(id) {
+	if (!runtimeEvents) {
+		delete self.aerEmitEvent;
+		return;
+	}
+	self.aerEmitEvent = function (json) {
+		self.postMessage({ type: 'event', id: id, event: JSON.parse(json), memoryMb: wasmMemoryMb() });
+	};
+}
 
 var FS_CONSTANTS = {
 	O_WRONLY: 1,
@@ -140,8 +190,9 @@ function deleteVirtualFile(path) {
 
 function statForPath(path) {
 	var normalized = normalizePath(path);
-	if (isOpfsPath(normalized) && opfsMount.files.has(normalized)) {
-		return createStats(normalized, false, opfsMount.files.get(normalized).size);
+	var mount = opfsMountFor(normalized);
+	if (mount && mount.files.has(normalized)) {
+		return createStats(normalized, false, mount.files.get(normalized).size);
 	}
 	if (fileData.has(normalized)) {
 		return createStats(normalized, false, fileData.get(normalized).length);
@@ -249,8 +300,53 @@ var OPFS_ENV_VAR = 'AER_WASM_OPFS_DIR';
 var opfsMount = null;
 var opfsUnavailableReason = 'not initialized';
 
+// The cache mount holds aer's cache: the database templates, their schema
+// snapshots and the parsed sources. Its files keep their paths and contents
+// between visits, so a later visit loads the templates the first one built,
+// and none of it is in this worker's memory.
+//
+// It is a second pool of sync access handles, in one OPFS directory that all
+// visits share. A file there starts with a header of OPFS_CACHE_HEADER bytes
+// that holds its path, and its contents follow the header. The header is
+// written when the last descriptor open for writing closes, and marked
+// incomplete before the contents change again, so a file that was being
+// written when the page was closed has no complete header and is discarded
+// by the next visit. aer writes each cache file under a temporary name and
+// renames it; a rename rewrites the header.
+//
+// The pool has OPFS_CACHE_FILES handles and does not grow. When none is
+// free, a file that is not open gives up its handle: the one opened longest
+// ago among the files under OPFS_CACHE_SMALL_FILE bytes, or among all files
+// when there is no such file. The large files are the database templates
+// and their schema snapshots, which take about 15 s to build again and
+// which the runtime opens once per visit; the small files are parsed
+// sources and hashes, and each run adds about two. A sync access handle is
+// exclusive, so one worker owns the mount at a time: it holds a handle on
+// the lock file, and a worker that cannot open the lock file runs without
+// the mount.
+var OPFS_CACHE_PATH = '/cache-opfs';
+var OPFS_CACHE_DIR = 'aer-cache-v1';
+var OPFS_CACHE_LOCK = 'lock';
+var OPFS_CACHE_FILES = 96;
+var OPFS_CACHE_MAX_BYTES = 512 * 1048576;
+var OPFS_CACHE_SMALL_FILE = 1048576;
+var OPFS_CACHE_HEADER = 1024;
+var OPFS_CACHE_MAGIC = 'AERCACH1';
+var OPFS_CACHE_PATH_OFFSET = 28;
+var cacheMount = null;
+var cacheMountReason = 'not initialized';
+
 function opfsErrorName(error) {
 	return (error && typeof error === 'object' && typeof error.name === 'string') ? error.name : String(error);
+}
+
+// isOpfsLockedError reports whether error is what createSyncAccessHandle
+// throws for a file that already has a sync access handle. The File System
+// standard names NoModificationAllowedError, which Chromium and Firefox
+// throw; WebKit throws InvalidStateError.
+function isOpfsLockedError(error) {
+	var name = opfsErrorName(error);
+	return name === 'NoModificationAllowedError' || name === 'InvalidStateError';
 }
 
 function opfsIOError(operation, error) {
@@ -275,7 +371,7 @@ async function initOpfsMount() {
 		var lockFile = await base.getFileHandle(workerId + OPFS_LOCK_SUFFIX, { create: true });
 		var lockHandle = await lockFile.createSyncAccessHandle();
 		var dir = await base.getDirectoryHandle(workerId, { create: true });
-		var mount = { base: base, workerId: workerId, dir: dir, lockHandle: lockHandle, free: [], files: new Map(), nextFileName: 0, growing: null };
+		var mount = { path: OPFS_MOUNT_PATH, headerSize: 0, persistent: false, base: base, workerId: workerId, dir: dir, lockHandle: lockHandle, free: [], files: new Map(), nextFileName: 0, growing: null };
 		await growOpfsPool(mount, OPFS_POOL_INITIAL);
 		opfsMount = mount;
 		return mount;
@@ -307,7 +403,7 @@ async function removeStaleOpfsWorkerDirs(base) {
 			var lockFile = await base.getFileHandle(e.name);
 			handle = await lockFile.createSyncAccessHandle();
 		} catch (error) {
-			if (opfsErrorName(error) === 'NoModificationAllowedError') {
+			if (isOpfsLockedError(error)) {
 				liveWorkers.add(e.name.slice(0, -OPFS_LOCK_SUFFIX.length));
 				continue;
 			}
@@ -351,36 +447,63 @@ function scheduleOpfsPoolGrowth(mount) {
 		});
 }
 
-function isOpfsPath(normalized) {
-	return opfsMount !== null && (normalized === OPFS_MOUNT_PATH || normalized.indexOf(OPFS_MOUNT_PATH + '/') === 0);
+// opfsMountFor returns the mount that holds normalized, or null.
+function opfsMountFor(normalized) {
+	var mounts = [cacheMount, opfsMount];
+	for (var i = 0; i < mounts.length; i++) {
+		var mount = mounts[i];
+		if (mount && (normalized === mount.path || normalized.indexOf(mount.path + '/') === 0)) {
+			return mount;
+		}
+	}
+	return null;
 }
 
-// opfsCreateFile binds a free handle to normalized and adds the name to its
-// directory. ENOSPC when the pool is empty: growth is asynchronous and cannot
-// complete during a synchronous run.
-function opfsCreateFile(normalized) {
-	var mount = opfsMount;
+function isOpfsPath(normalized) {
+	return opfsMountFor(normalized) !== null;
+}
+
+// opfsCreateFile binds a free handle of mount to normalized and adds the name
+// to its directory. ENOSPC when the pool is empty: the /tmp pool grows
+// asynchronously, which cannot complete during a synchronous run, and the
+// cache pool has only files that are open.
+function opfsCreateFile(mount, normalized) {
+	if (mount.persistent && encoder.encode(normalized).length > OPFS_CACHE_HEADER - OPFS_CACHE_PATH_OFFSET) {
+		throw fsError('ENAMETOOLONG', 'path too long for the cache mount: ' + normalized);
+	}
 	var slot = mount.free.pop();
+	if (!slot && mount.persistent && evictCacheFile(mount, true)) {
+		slot = mount.free.pop();
+	}
 	if (!slot) {
-		scheduleOpfsPoolGrowth(mount);
+		if (!mount.persistent) {
+			scheduleOpfsPoolGrowth(mount);
+		}
 		throw fsError('ENOSPC', 'no free OPFS file handles for ' + normalized);
 	}
-	var file = { name: slot.name, handle: slot.handle, size: 0, refs: 0, unlinked: false };
-	mount.files.set(normalized, file);
-	var parent = dirname(normalized);
-	ensureDir(parent);
-	directoryEntries.get(parent).add(basename(normalized));
-	mtimeByPath.set(normalized, Date.now());
-	mtimeByPath.set(parent, Date.now());
-	scheduleOpfsPoolGrowth(mount);
+	// A new file on the cache mount has no header until it is closed.
+	var file = { name: slot.name, handle: slot.handle, size: 0, refs: 0, writers: 0, unlinked: false, mount: mount, path: normalized, complete: false, dirty: mount.persistent, usedAt: Date.now() };
+	opfsRegisterFile(file);
+	mtimeByPath.set(dirname(normalized), Date.now());
+	if (!mount.persistent) {
+		scheduleOpfsPoolGrowth(mount);
+	}
 	return file;
+}
+
+function opfsRegisterFile(file) {
+	file.mount.files.set(file.path, file);
+	var parent = dirname(file.path);
+	ensureDir(parent);
+	directoryEntries.get(parent).add(basename(file.path));
+	mtimeByPath.set(file.path, file.usedAt);
 }
 
 // opfsForgetFile removes normalized from its directory. The handle returns to
 // the pool now, or when the last descriptor open on the file closes, so a
 // file deleted while open stays readable and writable through its descriptors.
 function opfsForgetFile(normalized, file) {
-	opfsMount.files.delete(normalized);
+	file.mount.files.delete(normalized);
 	mtimeByPath.delete(normalized);
 	var parent = dirname(normalized);
 	var children = directoryEntries.get(parent);
@@ -390,22 +513,306 @@ function opfsForgetFile(normalized, file) {
 	mtimeByPath.set(parent, Date.now());
 	if (file.refs > 0) {
 		file.unlinked = true;
+		if (file.mount.persistent && file.complete) {
+			// The handle is freed when the last descriptor closes. Until
+			// then the header must not claim the path for the next visit.
+			file.complete = false;
+			writeCacheHeader(file, false);
+		}
 		return;
 	}
 	opfsReleaseFile(file);
 }
 
+// opfsReleaseFile returns a file's handle to its pool. Truncating the file
+// removes its header as well, so the cache mount finds it free on the next
+// visit.
 function opfsReleaseFile(file) {
 	file.handle.truncate(0);
 	file.size = 0;
-	opfsMount.free.push({ name: file.name, handle: file.handle });
+	file.mount.free.push({ name: file.name, handle: file.handle });
 }
 
-function opfsCloseFile(file) {
+function opfsCloseFile(file, wasWritable) {
 	file.refs--;
-	if (file.refs === 0 && file.unlinked) {
-		opfsReleaseFile(file);
+	if (wasWritable) {
+		file.writers--;
 	}
+	if (file.unlinked) {
+		if (file.refs === 0) {
+			opfsReleaseFile(file);
+		}
+		return;
+	}
+	if (file.mount.persistent && file.dirty && file.writers === 0) {
+		sealCacheFile(file);
+	}
+}
+
+/* ---------- Cache mount: files that keep their paths between visits ---------- */
+
+// The header is: the magic (8 bytes), 1 for a complete file (uint32), the
+// length of the path in bytes (uint32), the time of the last use in
+// milliseconds (float64), a checksum of the two integers and the path
+// (uint32), and the path in UTF-8. Integers are little-endian.
+function cacheHeaderChecksum(complete, pathBytes) {
+	var hash = 0x811c9dc5;
+	var mix = function (byte) {
+		hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+	};
+	mix(complete ? 1 : 0);
+	mix(pathBytes.length & 0xff);
+	mix(pathBytes.length >>> 8);
+	for (var i = 0; i < pathBytes.length; i++) {
+		mix(pathBytes[i]);
+	}
+	return hash;
+}
+
+function writeCacheHeader(file, complete) {
+	var pathBytes = encoder.encode(file.path);
+	var header = new Uint8Array(OPFS_CACHE_HEADER);
+	var view = new DataView(header.buffer);
+	header.set(encoder.encode(OPFS_CACHE_MAGIC), 0);
+	view.setUint32(8, complete ? 1 : 0, true);
+	view.setUint32(12, pathBytes.length, true);
+	view.setFloat64(16, file.usedAt, true);
+	view.setUint32(24, cacheHeaderChecksum(complete, pathBytes), true);
+	header.set(pathBytes, OPFS_CACHE_PATH_OFFSET);
+	file.handle.write(header, { at: 0 });
+}
+
+// readCacheHeader returns the path and time of last use of a complete cache
+// file, or null for a free file, a file that was being written when its
+// worker ended, and a header that does not match its checksum.
+function readCacheHeader(handle) {
+	if (handle.getSize() < OPFS_CACHE_HEADER) {
+		return null;
+	}
+	var header = new Uint8Array(OPFS_CACHE_HEADER);
+	if (handle.read(header, { at: 0 }) !== OPFS_CACHE_HEADER) {
+		return null;
+	}
+	var view = new DataView(header.buffer);
+	if (decoder.decode(header.subarray(0, 8)) !== OPFS_CACHE_MAGIC || view.getUint32(8, true) !== 1) {
+		return null;
+	}
+	var length = view.getUint32(12, true);
+	if (length === 0 || length > OPFS_CACHE_HEADER - OPFS_CACHE_PATH_OFFSET) {
+		return null;
+	}
+	var pathBytes = header.subarray(OPFS_CACHE_PATH_OFFSET, OPFS_CACHE_PATH_OFFSET + length);
+	if (view.getUint32(24, true) !== cacheHeaderChecksum(true, pathBytes)) {
+		return null;
+	}
+	var path = decoder.decode(pathBytes);
+	if (normalizePath(path) !== path || path.indexOf(OPFS_CACHE_PATH + '/') !== 0) {
+		return null;
+	}
+	var usedAt = view.getFloat64(16, true);
+	return { path: path, usedAt: isFinite(usedAt) ? usedAt : 0 };
+}
+
+// opfsBeforeChange is called before the contents of a file change. On the
+// cache mount it marks a complete file incomplete, so that the file is
+// discarded if this worker ends before the change is finished.
+function opfsBeforeChange(file) {
+	if (!file.mount.persistent || file.dirty) {
+		return;
+	}
+	file.dirty = true;
+	if (file.complete) {
+		file.complete = false;
+		writeCacheHeader(file, false);
+	}
+}
+
+// sealCacheFile writes the header of a file whose contents are finished and
+// flushes the file, after which the next visit finds it under its path.
+function sealCacheFile(file) {
+	file.usedAt = Date.now();
+	writeCacheHeader(file, true);
+	file.handle.flush();
+	file.dirty = false;
+	file.complete = true;
+	mtimeByPath.set(file.path, file.usedAt);
+}
+
+// touchCacheFile records that a file was opened. The time decides which file
+// gives up its handle when the pool is full, in this visit and in later
+// ones, so it is written to the header of a complete file; an incomplete
+// file gets a header with the time when it is closed.
+function touchCacheFile(file) {
+	file.usedAt = Date.now();
+	if (file.complete) {
+		var bytes = new Uint8Array(8);
+		new DataView(bytes.buffer).setFloat64(0, file.usedAt, true);
+		file.handle.write(bytes, { at: 16 });
+	}
+}
+
+// evictCacheFile frees the handle of the file that was opened longest ago
+// and is not open. With smallFirst a file under OPFS_CACHE_SMALL_FILE bytes
+// is chosen when there is one. It reports whether a file was removed.
+function evictCacheFile(mount, smallFirst) {
+	var oldest = null;
+	var oldestSmall = null;
+	mount.files.forEach(function (file) {
+		if (file.refs !== 0) {
+			return;
+		}
+		if (!oldest || file.usedAt < oldest.usedAt) {
+			oldest = file;
+		}
+		if (file.size < OPFS_CACHE_SMALL_FILE && (!oldestSmall || file.usedAt < oldestSmall.usedAt)) {
+			oldestSmall = file;
+		}
+	});
+	var chosen = (smallFirst && oldestSmall) || oldest;
+	if (!chosen) {
+		return false;
+	}
+	opfsForgetFile(chosen.path, chosen);
+	return true;
+}
+
+function cacheMountBytes(mount) {
+	var total = 0;
+	mount.files.forEach(function (file) {
+		total += file.size;
+	});
+	return total;
+}
+
+// initCacheMount opens the cache directory's files and lists the complete
+// ones under their paths. It returns null, with the reason in
+// cacheMountReason, without OPFS and when another worker holds the lock.
+async function initCacheMount() {
+	if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+		cacheMountReason = 'navigator.storage.getDirectory is not available';
+		return null;
+	}
+	var opened = [];
+	try {
+		var root = await navigator.storage.getDirectory();
+		var dir = await root.getDirectoryHandle(OPFS_CACHE_DIR, { create: true });
+		var lockFile = await dir.getFileHandle(OPFS_CACHE_LOCK, { create: true });
+		var lockHandle;
+		try {
+			lockHandle = await lockFile.createSyncAccessHandle();
+		} catch (error) {
+			if (isOpfsLockedError(error)) {
+				cacheMountReason = 'another tab of this site is using it';
+				return null;
+			}
+			throw error;
+		}
+		opened.push(lockHandle);
+		var names = [];
+		for await (var entry of dir.values()) {
+			if (entry.kind === 'file' && /^f[0-9a-z]+$/.test(entry.name)) {
+				names.push(entry.name);
+			}
+		}
+		var mount = { path: OPFS_CACHE_PATH, headerSize: OPFS_CACHE_HEADER, persistent: true, dir: dir, lockHandle: lockHandle, free: [], files: new Map(), nextFileName: 0, growing: null };
+		var slots = await Promise.all(names.map(async function (name) {
+			var fileHandle = await dir.getFileHandle(name);
+			var handle = await fileHandle.createSyncAccessHandle();
+			opened.push(handle);
+			return { name: name, handle: handle };
+		}));
+		var found = new Map();
+		slots.forEach(function (slot) {
+			mount.nextFileName = Math.max(mount.nextFileName, parseInt(slot.name.slice(1), 36) + 1);
+			var header = readCacheHeader(slot.handle);
+			var other = header ? found.get(header.path) : null;
+			if (!header || (other && other.usedAt >= header.usedAt)) {
+				slot.handle.truncate(0);
+				mount.free.push(slot);
+				return;
+			}
+			if (other) {
+				// Two files claim the path: a rename over an existing file
+				// was interrupted. The one used last stays.
+				other.handle.truncate(0);
+				mount.free.push({ name: other.name, handle: other.handle });
+			}
+			found.set(header.path, { name: slot.name, handle: slot.handle, size: slot.handle.getSize() - OPFS_CACHE_HEADER, refs: 0, writers: 0, unlinked: false, mount: mount, path: header.path, complete: true, dirty: false, usedAt: header.usedAt });
+		});
+		ensureDir(OPFS_CACHE_PATH);
+		found.forEach(opfsRegisterFile);
+		var missing = OPFS_CACHE_FILES - (mount.files.size + mount.free.length);
+		if (missing > 0) {
+			await growOpfsPool(mount, missing);
+		}
+		while (cacheMountBytes(mount) > OPFS_CACHE_MAX_BYTES && evictCacheFile(mount, false)) {
+			// The file used longest ago is removed until the rest fits.
+		}
+		mount.foundFiles = mount.files.size;
+		mount.foundBytes = cacheMountBytes(mount);
+		cacheMount = mount;
+		return mount;
+	} catch (error) {
+		opened.forEach(function (handle) {
+			try {
+				handle.close();
+			} catch (_error) {
+				// The handle is already closed.
+			}
+		});
+		cacheMountReason = 'mount failed: ' + String(error);
+		return null;
+	}
+}
+
+// cacheMode is where aer's cache is for this worker: 'persistent' on the
+// cache mount, 'temporary' in this worker's own OPFS directory, which is
+// removed after the worker ends, or 'memory' under CACHE_ROOT, which is held
+// in this worker's memory and saved to IndexedDB.
+var cacheMode = 'memory';
+
+function cacheStatus() {
+	var status = { mode: cacheMode };
+	if (cacheMount) {
+		// What earlier visits left, counted before the runtime started.
+		status.files = cacheMount.foundFiles;
+		status.bytes = cacheMount.foundBytes;
+	} else if (cacheMode !== 'persistent') {
+		status.reason = cacheMountReason;
+	}
+	return status;
+}
+
+// initMounts opens the /tmp mount and, unless init.cache asks for another
+// place, the cache mount, and sets cacheMode. A choice that is not available
+// falls back to the next: persistent, temporary, memory.
+function initMounts(init) {
+	var wanted = init.cache === 'temporary' || init.cache === 'memory' ? init.cache : 'persistent';
+	if (wanted !== 'persistent') {
+		cacheMountReason = 'the page asked for a ' + wanted + ' cache';
+	}
+	return Promise.all([initOpfsMount(), wanted === 'persistent' ? initCacheMount() : null]).then(function () {
+		if (cacheMount) {
+			cacheMode = 'persistent';
+		} else if (wanted !== 'memory' && opfsMount) {
+			cacheMode = 'temporary';
+		} else {
+			cacheMode = 'memory';
+		}
+		return cacheMode;
+	});
+}
+
+// cacheDirEnv is the directory aer is told to keep its cache in, or null to
+// leave it under XDG_CACHE_HOME.
+function cacheDirEnv() {
+	if (cacheMode === 'persistent') {
+		return OPFS_CACHE_PATH + '/aer';
+	}
+	if (cacheMode === 'temporary') {
+		return OPFS_MOUNT_PATH + '/aer-cache';
+	}
+	return null;
 }
 
 function opfsStatus() {
@@ -415,16 +822,35 @@ function opfsStatus() {
 	return { mounted: false, reason: opfsUnavailableReason };
 }
 
+// MEMORY_ENV makes the runtime collect garbage sooner. WebAssembly memory
+// never shrinks, so the largest heap the runtime reaches stays allocated for
+// the life of the page, and Safari on iPhone closes a page at about 1.55 GB.
+// With the runtime's own defaults the runtime reaches 741 MB of WebAssembly
+// memory after both warm-ups of a first visit in WebKit when /tmp is on OPFS
+// and 812 MB when it is not; with these settings it reaches about 470 MB and
+// about 510 MB.
+//
+// GOGC and AER_STARTUP_GC_PERCENT are the heap growth, in percent of the
+// live heap, that starts a collection after and during start-up (the
+// runtime's defaults are 100 and 400). AER_WASM_GC_BYTES is the growth in
+// bytes at which the runtime runs a collection and waits for it (default
+// 512 MiB). A runtime release that does not know a setting ignores it.
+var MEMORY_ENV = {
+	GOGC: '50',
+	AER_STARTUP_GC_PERCENT: '50',
+	AER_WASM_GC_BYTES: '67108864'
+};
+
 // runtimeEnv is the environment the Go runtime starts with. It names the OPFS
 // mount only when the mount exists, so the runtime keeps its databases in
 // memory when it does not.
 function runtimeEnv() {
-	var env = {
+	var env = Object.assign({
 		HOME: '/home/web',
 		XDG_CACHE_HOME: CACHE_ROOT,
 		XDG_DATA_HOME: DATA_ROOT,
 		TMPDIR: '/tmp'
-	};
+	}, MEMORY_ENV);
 	if (opfsMount) {
 		env[OPFS_ENV_VAR] = OPFS_MOUNT_PATH;
 	}
@@ -434,7 +860,8 @@ function runtimeEnv() {
 function writeToOpfsEntry(entry, chunk, position) {
 	var file = entry.opfs;
 	var start = position != null ? position : (entry.append ? file.size : entry.position);
-	var written = file.handle.write(chunk, { at: start });
+	opfsBeforeChange(file);
+	var written = file.handle.write(chunk, { at: start + file.mount.headerSize });
 	if (start + written > file.size) {
 		file.size = start + written;
 	}
@@ -450,6 +877,10 @@ function writeToOpfsEntry(entry, chunk, position) {
 // so a file written in chunks reaches the cache database once.
 function writeToMemoryEntry(entry, chunk, position) {
 	var existing = fileData.get(entry.path) || new Uint8Array(0);
+	if (buffersAwaitingSave.has(existing.buffer)) {
+		// A queued save will read this buffer, so the write goes to a copy.
+		existing = cloneBytes(existing);
+	}
 	var start = position != null ? position : (entry.append ? existing.length : entry.position);
 	var next = growFileBytes(existing, start + chunk.length);
 	next.set(chunk, start);
@@ -493,26 +924,77 @@ function enqueueCachePersist(operation) {
 	});
 }
 
-function schedulePersistWrite(path, bytes) {
+// Buffers that a queued save will read, each with the number of saves queued
+// for it. writeToMemoryEntry copies such a buffer before it writes to it.
+var buffersAwaitingSave = new Map();
+
+function holdBufferForSave(buffer) {
+	buffersAwaitingSave.set(buffer, (buffersAwaitingSave.get(buffer) || 0) + 1);
+}
+
+function releaseBufferForSave(buffer) {
+	var count = buffersAwaitingSave.get(buffer) - 1;
+	if (count > 0) {
+		buffersAwaitingSave.set(buffer, count);
+	} else {
+		buffersAwaitingSave.delete(buffer);
+	}
+}
+
+// exactFileBytes returns bytes when it covers its whole buffer, and otherwise
+// a copy in a buffer of exactly its length. growFileBytes leaves up to as much
+// spare capacity as the file is long.
+function exactFileBytes(bytes) {
+	if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+		return bytes;
+	}
+	return cloneBytes(bytes);
+}
+
+// schedulePersistWrite queues a save of the file at path to IndexedDB with
+// the contents it has now. The file and the save share one buffer of exactly
+// the file's length. The worker used to hold three copies of each cache file
+// until its save finished: the file in a buffer with spare capacity, a copy
+// made here, and a copy of that copy made for the save. The cache of a first
+// visit is 67 MB, the saves wait until the runtime is idle, and that memory
+// counts toward the limit at which a phone closes the page.
+//
+// The save is skipped when the file was written, renamed or removed after it
+// was queued: each of those queues its own save or delete.
+function schedulePersistWrite(path) {
 	if (!shouldPersistPath(path)) {
 		return;
 	}
 	var normalized = normalizePath(path);
-	var snapshot = cloneBytes(bytes);
+	var current = fileData.get(normalized);
+	if (!current) {
+		return;
+	}
+	var saved = exactFileBytes(current);
+	if (saved !== current) {
+		fileData.set(normalized, saved);
+	}
+	holdBufferForSave(saved.buffer);
 	enqueueCachePersist(function () {
+		if (fileData.get(normalized) !== saved) {
+			releaseBufferForSave(saved.buffer);
+			return;
+		}
 		return openCacheDB().then(function (db) {
 			if (!db) {
 				return;
 			}
 			return new Promise(function (resolve, reject) {
 				var tx = db.transaction(CACHE_DB_STORE, 'readwrite');
-				var request = tx.objectStore(CACHE_DB_STORE).put({
-					path: normalized,
-					bytes: snapshot.buffer.slice(snapshot.byteOffset, snapshot.byteOffset + snapshot.byteLength)
-				});
+				var request = tx.objectStore(CACHE_DB_STORE).put({ path: normalized, bytes: saved.buffer });
 				request.onsuccess = function () { resolve(); };
 				request.onerror = function () { reject(request.error); };
 			});
+		}).then(function () {
+			releaseBufferForSave(saved.buffer);
+		}, function (error) {
+			releaseBufferForSave(saved.buffer);
+			throw error;
 		});
 	});
 }
@@ -536,31 +1018,63 @@ function schedulePersistDelete(path) {
 	});
 }
 
+// AER_CACHE_PREFIX is where aer keeps its cache when the cache is in this
+// worker's memory. With the cache on OPFS nothing is written there.
+var AER_CACHE_PREFIX = CACHE_ROOT + '/aer/';
+
+// loadPersistentCache reads the files saved in IndexedDB into memory. When
+// the cache is on OPFS, the copies of aer's cache that an earlier visit
+// saved there are deleted without being read: they are 67 MB after one
+// visit and the runtime would not look at them.
 function loadPersistentCache() {
+	var skipAerCache = cacheMode !== 'memory';
 	return openCacheDB().then(function (db) {
 		if (!db) {
 			return;
 		}
 		return new Promise(function (resolve) {
-			var request = db.transaction(CACHE_DB_STORE, 'readonly').objectStore(CACHE_DB_STORE).getAll();
-			request.onsuccess = function () {
-				(request.result || []).forEach(function (entry) {
-					if (!entry || typeof entry.path !== 'string' || !shouldPersistPath(entry.path)) {
+			var store = db.transaction(CACHE_DB_STORE, 'readwrite').objectStore(CACHE_DB_STORE);
+			var keysRequest = store.getAllKeys();
+			keysRequest.onerror = function () { resolve(); };
+			keysRequest.onsuccess = function () {
+				var keys = (keysRequest.result || []).filter(function (key) { return typeof key === 'string'; });
+				var pending = keys.length;
+				if (pending === 0) {
+					resolve();
+					return;
+				}
+				var done = function () {
+					pending--;
+					if (pending === 0) {
+						resolve();
+					}
+				};
+				keys.forEach(function (key) {
+					if (!shouldPersistPath(key) || (skipAerCache && key.indexOf(AER_CACHE_PREFIX) === 0)) {
+						var removal = store.delete(key);
+						removal.onsuccess = done;
+						removal.onerror = done;
 						return;
 					}
-					var bytes = null;
-					if (entry.bytes instanceof ArrayBuffer) {
-						bytes = new Uint8Array(entry.bytes);
-					} else if (ArrayBuffer.isView(entry.bytes)) {
-						bytes = new Uint8Array(entry.bytes.buffer, entry.bytes.byteOffset, entry.bytes.byteLength);
-					}
-					if (bytes) {
-						writeVirtualFile(entry.path, cloneBytes(bytes));
-					}
+					var request = store.get(key);
+					request.onerror = done;
+					request.onsuccess = function () {
+						var entry = request.result;
+						var bytes = null;
+						if (entry && entry.bytes instanceof ArrayBuffer) {
+							bytes = new Uint8Array(entry.bytes);
+						} else if (entry && ArrayBuffer.isView(entry.bytes)) {
+							bytes = new Uint8Array(entry.bytes.buffer, entry.bytes.byteOffset, entry.bytes.byteLength);
+						}
+						if (bytes) {
+							// The stored buffer belongs to this worker, so it
+							// becomes the file without a copy.
+							writeVirtualFile(key, bytes);
+						}
+						done();
+					};
 				});
-				resolve();
 			};
-			request.onerror = function () { resolve(); };
 		});
 	}).catch(function (error) {
 		console.warn('failed to load persisted cache', error);
@@ -621,14 +1135,16 @@ function installNodeShims() {
 		constants: FS_CONSTANTS,
 		writeSync: function (fd, buf) {
 			if (fd === 1 || fd === 2 || !fdTable.has(fd)) {
-				outputBuf += decoder.decode(buf);
-				var newlineIndex = outputBuf.indexOf('\n');
+				var stream = fd === 1 ? 'stdout' : 'stderr';
+				var pending = outputBufs[stream] + decoder.decode(buf);
+				var newlineIndex = pending.indexOf('\n');
 				while (newlineIndex >= 0) {
-					var line = outputBuf.slice(0, newlineIndex).replace(/\r$/, '');
-					self.postMessage({ type: 'stdout', line: line });
-					outputBuf = outputBuf.slice(newlineIndex + 1);
-					newlineIndex = outputBuf.indexOf('\n');
+					var line = pending.slice(0, newlineIndex).replace(/\r$/, '');
+					self.postMessage({ type: 'stdout', stream: stream, line: line, memoryMb: wasmMemoryMb() });
+					pending = pending.slice(newlineIndex + 1);
+					newlineIndex = pending.indexOf('\n');
 				}
+				outputBufs[stream] = pending;
 				return buf.length;
 			}
 			var entry = fdTable.get(fd);
@@ -684,21 +1200,26 @@ function installNodeShims() {
 			var append = (flags & FS_CONSTANTS.O_APPEND) !== 0;
 			var fd;
 
-			if (isOpfsPath(normalized) && !directoryEntries.has(normalized)) {
-				var file = opfsMount.files.get(normalized) || null;
+			var mount = opfsMountFor(normalized);
+			if (mount && !directoryEntries.has(normalized)) {
+				var file = mount.files.get(normalized) || null;
 				try {
 					if (!file) {
 						if (!create) {
 							callback(fsError('ENOENT', 'file not found'));
 							return;
 						}
-						file = opfsCreateFile(normalized);
+						file = opfsCreateFile(mount, normalized);
 					} else if (exclusive && create) {
 						callback(fsError('EEXIST', 'file exists'));
 						return;
 					}
+					if (mount.persistent) {
+						touchCacheFile(file);
+					}
 					if (trunc && writable && file.size > 0) {
-						file.handle.truncate(0);
+						opfsBeforeChange(file);
+						file.handle.truncate(mount.headerSize);
 						file.size = 0;
 						mtimeByPath.set(normalized, Date.now());
 					}
@@ -707,6 +1228,9 @@ function installNodeShims() {
 					return;
 				}
 				file.refs++;
+				if (writable) {
+					file.writers++;
+				}
 				fd = nextFD++;
 				fdTable.set(fd, { path: normalized, position: append ? file.size : 0, isDir: false, writable: writable, append: append, opfs: file });
 				callback(null, fd);
@@ -738,7 +1262,7 @@ function installNodeShims() {
 			if (trunc && writable) {
 				fileData.set(normalized, new Uint8Array(0));
 				mtimeByPath.set(normalized, Date.now());
-				schedulePersistWrite(normalized, new Uint8Array(0));
+				schedulePersistWrite(normalized);
 			}
 			fd = nextFD++;
 			fdTable.set(fd, {
@@ -756,13 +1280,13 @@ function installNodeShims() {
 			fdTable.delete(fd);
 			if (entry && entry.opfs) {
 				try {
-					opfsCloseFile(entry.opfs);
+					opfsCloseFile(entry.opfs, entry.writable);
 				} catch (error) {
 					callback(opfsIOError('close', error));
 					return;
 				}
 			} else if (entry && entry.dirty && fileData.has(entry.path)) {
-				schedulePersistWrite(entry.path, fileData.get(entry.path));
+				schedulePersistWrite(entry.path);
 			}
 			callback(null);
 		},
@@ -816,7 +1340,7 @@ function installNodeShims() {
 			var readBytes;
 			if (entry.opfs) {
 				try {
-					readBytes = entry.opfs.handle.read(buffer.subarray(offset, offset + length), { at: start });
+					readBytes = entry.opfs.handle.read(buffer.subarray(offset, offset + length), { at: start + entry.opfs.mount.headerSize });
 				} catch (error) {
 					callback(opfsIOError('read', error));
 					return;
@@ -865,7 +1389,8 @@ function installNodeShims() {
 			var length = Math.max(0, len || 0);
 			if (entry.opfs) {
 				try {
-					entry.opfs.handle.truncate(length);
+					opfsBeforeChange(entry.opfs);
+					entry.opfs.handle.truncate(length + entry.opfs.mount.headerSize);
 				} catch (error) {
 					callback(opfsIOError('ftruncate', error));
 					return;
@@ -895,8 +1420,8 @@ function installNodeShims() {
 		rename: function (from, to, callback) {
 			var src = normalizePath(from);
 			var dst = normalizePath(to);
-			var srcOnMount = isOpfsPath(src);
-			if (srcOnMount !== isOpfsPath(dst)) {
+			var srcMount = opfsMountFor(src);
+			if (srcMount !== opfsMountFor(dst)) {
 				callback(fsError('EXDEV', 'cannot rename across the OPFS mount boundary'));
 				return;
 			}
@@ -904,29 +1429,36 @@ function installNodeShims() {
 				callback(fsError('EISDIR', 'destination is a directory'));
 				return;
 			}
-			if (srcOnMount) {
-				var file = opfsMount.files.get(src);
+			if (srcMount) {
+				var file = srcMount.files.get(src);
 				if (!file) {
 					callback(fsError('ENOENT', 'file not found'));
 					return;
 				}
 				try {
-					var replaced = opfsMount.files.get(dst);
+					var replaced = srcMount.files.get(dst);
 					if (replaced && replaced !== file) {
 						opfsForgetFile(dst, replaced);
 					}
-					opfsMount.files.delete(src);
+					srcMount.files.delete(src);
 					mtimeByPath.delete(src);
 					var srcChildren = directoryEntries.get(dirname(src));
 					if (srcChildren) {
 						srcChildren.delete(basename(src));
 					}
 					mtimeByPath.set(dirname(src), Date.now());
-					opfsMount.files.set(dst, file);
+					file.path = dst;
+					srcMount.files.set(dst, file);
 					ensureDir(dirname(dst));
 					directoryEntries.get(dirname(dst)).add(basename(dst));
 					mtimeByPath.set(dst, Date.now());
 					mtimeByPath.set(dirname(dst), Date.now());
+					if (srcMount.persistent && file.complete) {
+						// The next visit finds the file under its new path.
+						file.usedAt = Date.now();
+						writeCacheHeader(file, true);
+						file.handle.flush();
+					}
 				} catch (error) {
 					callback(opfsIOError('rename', error));
 					return;
@@ -942,9 +1474,11 @@ function installNodeShims() {
 			if (fileData.has(dst)) {
 				deleteVirtualFile(dst);
 			}
-			writeVirtualFile(dst, cloneBytes(bytes));
-			schedulePersistWrite(dst, bytes);
+			// The buffer moves to the new name; nothing else refers to it
+			// once the old name is removed.
+			writeVirtualFile(dst, bytes);
 			deleteVirtualFile(src);
+			schedulePersistWrite(dst);
 			callback(null);
 		},
 		rmdir: function (path, callback) {
@@ -967,8 +1501,9 @@ function installNodeShims() {
 		truncate: function (_path, _length, callback) { callback(fsError('EROFS', 'read-only filesystem')); },
 		unlink: function (path, callback) {
 			var normalized = normalizePath(path);
-			if (isOpfsPath(normalized)) {
-				var file = opfsMount.files.get(normalized);
+			var mount = opfsMountFor(normalized);
+			if (mount) {
+				var file = mount.files.get(normalized);
 				if (!file) {
 					callback(directoryEntries.has(normalized) ? fsError('EISDIR', 'is a directory') : fsError('ENOENT', 'file not found'));
 					return;
@@ -995,14 +1530,24 @@ function installNodeShims() {
 
 /* ---------- Runtime zip download and extraction ---------- */
 
-function fetchBytesWithProgress(url, onProgress) {
+// The runtime is a 192 MB wasm module in a 42 MB zip. Every full copy of it
+// the worker holds adds to the tab's memory, and iOS Safari ends a tab whose
+// memory passes its limit, so this code avoids holding copies: the download is
+// kept as a Blob, the zip is read in small slices of it, and aer.wasm is
+// decompressed as a stream straight into WebAssembly.instantiateStreaming,
+// which compiles it as the bytes arrive.
+
+// fetchZipWithProgress downloads url into a Blob, reporting the bytes
+// received. The chunks are not joined into one array; the Blob is built from
+// them and they are released.
+function fetchZipWithProgress(url, onProgress) {
 	return fetch(url, { headers: { Accept: 'application/octet-stream' } }).then(function (res) {
 		if (!res.ok) {
 			throw new Error('HTTP ' + res.status + ' while downloading ' + url);
 		}
 		var total = parseInt(res.headers.get('Content-Length') || '0', 10);
 		if (!res.body || !res.body.getReader) {
-			return res.arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+			return res.blob();
 		}
 		var reader = res.body.getReader();
 		var chunks = [];
@@ -1010,13 +1555,9 @@ function fetchBytesWithProgress(url, onProgress) {
 		function pump() {
 			return reader.read().then(function (step) {
 				if (step.done) {
-					var out = new Uint8Array(received);
-					var offset = 0;
-					chunks.forEach(function (chunk) {
-						out.set(chunk, offset);
-						offset += chunk.length;
-					});
-					return out;
+					var blob = new Blob(chunks);
+					chunks = null;
+					return blob;
 				}
 				chunks.push(step.value);
 				received += step.value.length;
@@ -1030,67 +1571,91 @@ function fetchBytesWithProgress(url, onProgress) {
 	});
 }
 
-function inflateRaw(compressedData) {
-	var input = Uint8Array.from(compressedData);
-	var stream = new Blob([input.buffer]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-	return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+function readBlobBytes(blob, start, end) {
+	return blob.slice(start, end).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
 }
 
-function extractWasmRuntimeFromZip(zipBytes) {
-	var zipView = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
-	var offset = 0;
+// readZipEntries lists the entries of zipBlob from their local file headers.
+// Each entry's data is a slice of the Blob, so listing copies no file data.
+function readZipEntries(zipBlob) {
 	var entries = [];
-	while (offset + 4 <= zipView.byteLength) {
-		var signature = zipView.getUint32(offset, true);
-		if (signature !== 0x04034b50) {
-			break;
+	function next(offset) {
+		if (offset + 30 > zipBlob.size) {
+			return Promise.resolve(entries);
 		}
-		var generalPurposeBits = zipView.getUint16(offset + 6, true);
-		var compressionMethod = zipView.getUint16(offset + 8, true);
-		var compressedSize = zipView.getUint32(offset + 18, true);
-		var fileNameLength = zipView.getUint16(offset + 26, true);
-		var extraLength = zipView.getUint16(offset + 28, true);
-		if ((generalPurposeBits & 0x08) !== 0) {
-			throw new Error('Unsupported wasm zip: data descriptor entries');
-		}
-		var fileNameStart = offset + 30;
-		var dataStart = fileNameStart + fileNameLength + extraLength;
-		var dataEnd = dataStart + compressedSize;
-		if (dataEnd > zipView.byteLength) {
-			throw new Error('Invalid wasm zip: truncated entry');
-		}
-		var fileName = decoder.decode(zipBytes.subarray(fileNameStart, fileNameStart + fileNameLength));
-		entries.push({
-			name: fileName.replace(/\\/g, '/').split('/').pop(),
-			method: compressionMethod,
-			data: zipBytes.subarray(dataStart, dataEnd)
-		});
-		offset = dataEnd;
-	}
-
-	var wasmBytes = null;
-	var wasmExecBytes = null;
-	var chain = Promise.resolve();
-	entries.forEach(function (entry) {
-		if (entry.name !== 'aer.wasm' && entry.name !== 'aer-web.wasm' && entry.name !== 'wasm_exec.js') {
-			return;
-		}
-		chain = chain.then(function () {
-			var decoded = entry.method === 0 ? Promise.resolve(entry.data) : inflateRaw(entry.data);
-			return decoded.then(function (data) {
-				if (entry.name === 'wasm_exec.js') {
-					wasmExecBytes = data;
-				} else {
-					wasmBytes = data;
-				}
+		return readBlobBytes(zipBlob, offset, offset + 30).then(function (header) {
+			var view = new DataView(header.buffer);
+			if (view.getUint32(0, true) !== 0x04034b50) {
+				return entries;
+			}
+			var generalPurposeBits = view.getUint16(6, true);
+			var compressionMethod = view.getUint16(8, true);
+			var compressedSize = view.getUint32(18, true);
+			var fileNameLength = view.getUint16(26, true);
+			var extraLength = view.getUint16(28, true);
+			if ((generalPurposeBits & 0x08) !== 0) {
+				throw new Error('Unsupported wasm zip: data descriptor entries');
+			}
+			if (compressionMethod !== 0 && compressionMethod !== 8) {
+				throw new Error('Unsupported wasm zip: compression method ' + compressionMethod);
+			}
+			var fileNameStart = offset + 30;
+			var dataStart = fileNameStart + fileNameLength + extraLength;
+			var dataEnd = dataStart + compressedSize;
+			if (dataEnd > zipBlob.size) {
+				throw new Error('Invalid wasm zip: truncated entry');
+			}
+			return readBlobBytes(zipBlob, fileNameStart, fileNameStart + fileNameLength).then(function (nameBytes) {
+				entries.push({
+					name: decoder.decode(nameBytes).replace(/\\/g, '/').split('/').pop(),
+					method: compressionMethod,
+					data: zipBlob.slice(dataStart, dataEnd)
+				});
+				return next(dataEnd);
 			});
 		});
-	});
-	return chain.then(function () {
-		if (!wasmBytes || !wasmExecBytes) {
+	}
+	return next(0);
+}
+
+// zipEntryStream returns the uncompressed contents of entry as a stream.
+function zipEntryStream(entry) {
+	var stream = entry.data.stream();
+	return entry.method === 0 ? stream : stream.pipeThrough(new DecompressionStream('deflate-raw'));
+}
+
+// findWasmRuntime returns the aer.wasm entry, still compressed, and the
+// source of wasm_exec.js.
+function findWasmRuntime(zipBlob) {
+	return readZipEntries(zipBlob).then(function (entries) {
+		var wasmEntry = null;
+		var wasmExecEntry = null;
+		entries.forEach(function (entry) {
+			if (entry.name === 'aer.wasm' || entry.name === 'aer-web.wasm') {
+				wasmEntry = entry;
+			} else if (entry.name === 'wasm_exec.js') {
+				wasmExecEntry = entry;
+			}
+		});
+		if (!wasmEntry || !wasmExecEntry) {
 			throw new Error('Wasm zip missing aer.wasm or wasm_exec.js');
 		}
-		return { wasmBytes: wasmBytes, wasmExecSource: decoder.decode(wasmExecBytes) };
+		return new Response(zipEntryStream(wasmExecEntry)).text().then(function (wasmExecSource) {
+			return { wasmEntry: wasmEntry, wasmExecSource: wasmExecSource };
+		});
+	});
+}
+
+// instantiateWasmEntry decompresses entry into WebAssembly.instantiateStreaming,
+// so the uncompressed module is never held as one ArrayBuffer. Browsers
+// without instantiateStreaming get the module as an ArrayBuffer instead.
+function instantiateWasmEntry(entry, importObject) {
+	var response = new Response(zipEntryStream(entry), { headers: { 'Content-Type': 'application/wasm' } });
+	if (typeof WebAssembly.instantiateStreaming === 'function') {
+		return WebAssembly.instantiateStreaming(response, importObject);
+	}
+	return response.arrayBuffer().then(function (bytes) {
+		return WebAssembly.instantiate(bytes, importObject);
 	});
 }
 
@@ -1113,28 +1678,49 @@ function waitForGlobal(name, timeoutMs) {
 
 /* ---------- Worker protocol ---------- */
 
-function progress(stage, detail) {
-	self.postMessage({ type: 'progress', stage: stage, detail: detail || '' });
+// The runtime's WebAssembly memory, once the module is instantiated.
+var wasmMemory = null;
+
+// wasmMemoryMb is the size of the runtime's WebAssembly memory in MB, or 0
+// before the module is instantiated. Messages carry it so that the page can
+// report it (see ?report=1 in index.html).
+function wasmMemoryMb() {
+	return wasmMemory ? Math.round(wasmMemory.buffer.byteLength / 1048576) : 0;
+}
+
+// zipBytes is the size of the downloaded zip; the message that follows the
+// download carries it.
+function progress(stage, detail, zipBytes) {
+	var message = { type: 'progress', stage: stage, detail: detail || '', memoryMb: wasmMemoryMb() };
+	if (zipBytes) {
+		message.zipBytes = zipBytes;
+	}
+	self.postMessage(message);
+}
+
+// The size of a download in megabytes of 1,000,000 bytes, as file sizes are
+// usually stated. Memory sizes in this worker are in units of 1,048,576 bytes.
+function downloadMb(bytes) {
+	return Math.round(bytes / 1000000);
 }
 
 function startRuntime(init) {
 	if (typeof init.cwd === 'string' && init.cwd.charAt(0) === '/') {
 		cwdPath = normalizePath(init.cwd);
 	}
-	// Opening the OPFS handles overlaps the download. The mount decides
-	// where the runtime puts its databases, so it is settled before the
-	// runtime starts.
-	var mountReady = initOpfsMount();
-	return loadPersistentCache().then(function () {
-		progress('download', 'Fetching the aer runtime…');
-		return fetchBytesWithProgress(init.zipUrl, function (received, total) {
-			progress('download', total > 0
-				? 'Fetching the aer runtime… ' + Math.round(received / 1048576) + ' / ' + Math.round(total / 1048576) + ' MB'
-				: 'Fetching the aer runtime… ' + Math.round(received / 1048576) + ' MB');
-		});
-	}).then(function (zipBytes) {
-		progress('extract', 'Unpacking the runtime…');
-		return extractWasmRuntimeFromZip(zipBytes);
+	// Opening the OPFS handles overlaps the download. The mounts decide
+	// where the runtime puts its databases and its cache, and which saved
+	// files are read into memory, so both are settled before the runtime
+	// starts.
+	var mountReady = initMounts(init).then(loadPersistentCache);
+	progress('download', 'Fetching the aer runtime…');
+	return fetchZipWithProgress(init.zipUrl, function (received, total) {
+		progress('download', total > 0
+			? 'Fetching the aer runtime… ' + downloadMb(received) + ' / ' + downloadMb(total) + ' MB'
+			: 'Fetching the aer runtime… ' + downloadMb(received) + ' MB');
+	}).then(function (zipBlob) {
+		progress('extract', 'Unpacking the runtime…', zipBlob.size);
+		return findWasmRuntime(zipBlob);
 	}).then(function (runtime) {
 		return mountReady.then(function () { return runtime; });
 	}).then(function (runtime) {
@@ -1148,13 +1734,27 @@ function startRuntime(init) {
 
 		var go = new self.Go();
 		go.env = Object.assign({}, go.env || {}, runtimeEnv());
-		return WebAssembly.instantiate(runtime.wasmBytes, go.importObject).then(function (result) {
+		if (cacheDirEnv()) {
+			// aer's cache then goes to OPFS in place of /cache, which is
+			// held in this worker's memory: 67 MB after a first visit,
+			// plus the buffers a file passes through while it is written.
+			go.env.AER_CACHE_DIR = cacheDirEnv();
+		}
+		if (init.report) {
+			// The runtime then prints a line with its heap sizes for each
+			// collection it waits for, which gives the page a message to
+			// report about every 64 MiB of allocation.
+			go.env.AER_WASM_GC_DEBUG = '1';
+		}
+		return instantiateWasmEntry(runtime.wasmEntry, go.importObject).then(function (result) {
+			wasmMemory = result.instance.exports.mem || null;
 			go.run(result.instance);
 			return waitForGlobal('aerExec', 10000);
 		});
 	}).then(function () {
 		var version = typeof self.aerWasmVersion === 'function' ? self.aerWasmVersion() : 'dev';
-		self.postMessage({ type: 'ready', version: version, opfs: opfsStatus() });
+		runtimeEvents = runtimeEventsVersion();
+		self.postMessage({ type: 'ready', version: version, opfs: opfsStatus(), memoryMb: wasmMemoryMb(), cache: cacheStatus(), events: runtimeEvents });
 	});
 }
 
@@ -1198,9 +1798,10 @@ self.onmessage = function (event) {
 			self.aerEmitTestResult = function (json) {
 				self.postMessage({ type: 'test-result', id: testId, test: JSON.parse(json) });
 			};
+			forwardEvents(testId);
 			// aerRunTests returns its JSON synchronously, not a Promise.
-			var raw = self.aerRunTests(JSON.stringify(message.request));
-			self.postMessage({ type: 'test-done', id: testId, response: JSON.parse(raw) });
+			var raw = self.aerRunTests(JSON.stringify(requestWithEvents(message.request, testId)));
+			self.postMessage({ type: 'test-done', id: testId, response: JSON.parse(raw), memoryMb: wasmMemoryMb() });
 		}).catch(function (error) {
 			self.postMessage({ type: 'test-done', id: testId, response: { error: String(error && error.message || error) } });
 		});
@@ -1214,17 +1815,23 @@ self.onmessage = function (event) {
 			return;
 		}
 		runtimeReady.then(function () {
-			self.aerEmitDebugLine = function (line) {
-				self.postMessage({ type: 'debug', id: id, line: line });
-			};
-			return Promise.resolve(self.aerExec(JSON.stringify(message.request))).then(function (raw) {
+			forwardEvents(id);
+			if (runtimeEvents) {
+				// The System.debug lines arrive as apex.debug events.
+				delete self.aerEmitDebugLine;
+			} else {
+				self.aerEmitDebugLine = function (line) {
+					self.postMessage({ type: 'debug', id: id, line: line });
+				};
+			}
+			return Promise.resolve(self.aerExec(JSON.stringify(requestWithEvents(message.request, id)))).then(function (raw) {
 				var response;
 				try {
 					response = JSON.parse(raw);
 				} catch (_error) {
 					response = { error: 'unparseable runtime response' };
 				}
-				self.postMessage({ type: 'result', id: id, response: response });
+				self.postMessage({ type: 'result', id: id, response: response, memoryMb: wasmMemoryMb() });
 			});
 		}).catch(function (error) {
 			self.postMessage({ type: 'result', id: id, response: { error: String(error && error.message || error) } });

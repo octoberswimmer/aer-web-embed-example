@@ -1,0 +1,91 @@
+daemon off;
+# Stay attached to the dyno process; the Procfile's web process runs this.
+
+pid /app/nginx.pid;
+# /app is $HOME and the working directory of a Heroku dyno.
+
+error_log stderr info;
+
+worker_processes <%= ENV['NGINX_WORKERS'] || 4 %>;
+
+events {
+	use epoll;
+	accept_mutex on;
+	worker_connections <%= ENV['NGINX_WORKER_CONNECTIONS'] || 1024 %>;
+}
+
+http {
+	gzip on;
+	gzip_comp_level 2;
+	gzip_min_length 512;
+	gzip_proxied any; # The Heroku router sends a Via header.
+	gzip_types application/javascript text/javascript;
+
+	server_tokens off;
+
+	log_format l2met 'measure#nginx.service=$request_time request_id=$http_x_request_id';
+	access_log /dev/stdout l2met;
+
+	include mime.types;
+	default_type application/octet-stream;
+	sendfile on;
+
+	client_body_timeout <%= ENV['NGINX_CLIENT_BODY_TIMEOUT'] || 5 %>;
+
+	server {
+		listen <%= ENV["PORT"] %>;
+		server_name _;
+		keepalive_timeout 5;
+
+		## nginx listens on a private $PORT behind the Heroku router, so an
+		## absolute redirect would name that port and http. A relative
+		## redirect keeps the public host and scheme.
+		absolute_redirect off;
+
+		## HTTPS only. Browsers give OPFS to secure contexts, and without
+		## OPFS the runtime keeps its databases in memory.
+		if ($http_x_forwarded_proto != "https") {
+			return 301 https://$host$request_uri;
+		}
+
+		## The page's files are at the top of the repository, next to the
+		## README, the tests and this configuration, so the document root is
+		## the repository and only the files named below are served.
+		root .;
+
+		location = / {
+			add_header Cache-Control "no-cache";
+			try_files /index.html =404;
+		}
+
+		location ~ ^/(index\.html|aer-worker\.js|memory-limit\.html)$ {
+			add_header Cache-Control "no-cache";
+		}
+
+		## A runtime build committed for testing, loaded with
+		## ?wasmZip=/aer_local.zip. no-cache makes the browser check for a
+		## newer file on each load; an unchanged file is answered with 304.
+		location = /aer_local.zip {
+			add_header Cache-Control "no-cache";
+		}
+
+		## memory-limit.html compiles this file with
+		## WebAssembly.compileStreaming, which requires application/wasm.
+		location = /aer.wasm {
+			types { }
+			default_type application/wasm;
+			add_header Cache-Control "no-cache";
+		}
+
+		## The page requests /mark?... when it is loaded with ?report=1. The
+		## Heroku router logs each request with its query string, which
+		## holds the stage the runtime reached and its memory size.
+		location = /mark {
+			return 204;
+		}
+
+		location / {
+			return 404;
+		}
+	}
+}
