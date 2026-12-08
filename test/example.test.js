@@ -159,11 +159,11 @@ test('nginx serves only the page\'s files, over HTTPS', () => {
 	const allowed = /location ~ \^\/\(([^)]+)\)\$/.exec(conf);
 	assert.ok(allowed, 'the page files should be listed in one location');
 	const names = allowed[1].split('|').map((name) => name.replace(/\\/g, ''));
-	assert.deepEqual(names, ['index.html', 'aer-worker.js', 'memory-limit.html']);
+	assert.deepEqual(names, ['index.html', 'aer-worker.js']);
 	assert.ok(html.includes("new Worker('aer-worker.js')") || html.includes('aer-worker.js'), 'the page loads the worker from its own origin');
 	assert.ok(conf.includes('location = /aer_local.zip {'), 'a committed test build should be served');
 	assert.ok(/location \/ \{\s+return 404;\s+\}/.test(conf), 'other repository files should not be served');
-	assert.ok(/location = \/aer\.wasm \{\s+types \{ \}\s+default_type application\/wasm;/.test(conf), 'aer.wasm needs the application/wasm type');
+	assert.ok(!conf.includes('aer.wasm') && !conf.includes('memory-limit'), 'test pages and unpacked modules should not be served');
 });
 
 test('worker reads the runtime zip from a Blob without unpacking aer.wasm', async () => {

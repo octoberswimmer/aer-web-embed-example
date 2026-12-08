@@ -16,10 +16,6 @@ Use the latest stable aer release, currently **v1.6.35**. Every exercise of the 
 was run against v1.6.35 in Chrome and in WebKit on 2026-12-07, and the figures below
 were measured with it that day.
 
-Releases before v1.6.34 do not run in Safari on iPhone (see
-[Phones and tablets](#phones-and-tablets)) and do not deliver output as typed events
-(see [Output events](#output-events)).
-
 ## The sample application
 
 The sample page has three exercises, one for each way of checking a solution:
@@ -69,11 +65,9 @@ git push heroku main
 ```
 
 `Procfile` starts the buildpack's `bin/start-nginx-static`, which renders
-`config/nginx.conf.erb`. The configuration redirects HTTP to HTTPS and serves only
-`index.html` and `aer-worker.js` from the top of the repository, and
-`memory-limit.html`, `aer_local.zip` and `aer.wasm` when they are there; every other
-path, including this README and the tests, returns 404. Those files are sent with
-`Cache-Control: no-cache`, so a browser checks for a newer copy on each load.
+`config/nginx.conf.erb`. The configuration redirects HTTP to HTTPS, serves `index.html`
+and `aer-worker.js` with `Cache-Control: no-cache`, so that a browser checks for a newer
+copy on each load, and returns 404 for this README and the tests.
 
 Loading the page with `?report=1` makes it request `/mark?…` from its own server as the
 runtime starts and runs: at each stage change, and otherwise at most once a second. Each
@@ -92,16 +86,9 @@ each collection it waits for, and each line gives the page something to report.
 
 The worker keeps aer's cache on OPFS between visits when it can (see
 [Where the worker stores data](#where-the-worker-stores-data)). Two URL parameters choose
-another place, for comparison: `?cache=temporary` puts the cache in the worker's own OPFS
+another place: `?cache=temporary` puts the cache in the worker's own OPFS
 directory, which is removed after the worker ends, and `?cache=memory` keeps it in the
 worker's memory and saves it to IndexedDB, which is what the worker does without OPFS.
-
-`aer_local.zip` is the name for a runtime build that tests a change before it is
-released. The repository holds none. A zip of that name is served when it is committed
-to the branch that is pushed, and the page loads it only with
-`?wasmZip=/aer_local.zip`. `memory-limit.html` and `aer.wasm` are not in the repository
-either: the first is a test page that fills memory until the browser closes it, to find
-the limit of a device, and it can compile the second, an unpacked module.
 
 ### Testing the sample
 
@@ -165,8 +152,6 @@ Each worker uses its own directory under `aer-tmp/` in the origin's OPFS and hol
 lock file open while it runs. A worker that starts later deletes the directories of
 workers that have exited, so OPFS does not fill up across visits.
 
-The `/tmp` mount is a port of the mount in aer's VS Code web extension.
-
 ### The cache mount
 
 aer's cache is 30 MB after a first visit: a database template of 8.9 MB, its 20.6 MB
@@ -190,8 +175,8 @@ contents follow the header.
 | The cache holds more than 512 MB when the worker starts | Files are removed, the one opened longest ago first, until the rest is under the limit. |
 | OPFS is not available | The cache is under `/cache`, in the worker's memory, and is saved to IndexedDB after each run. |
 
-When the cache is on OPFS, the worker deletes the copies of aer's cache that an earlier
-version of this page saved to IndexedDB, without reading them.
+When the cache is on OPFS, the worker deletes any copy of aer's cache that an earlier
+visit without OPFS saved to IndexedDB, without reading it.
 
 Measured in WebKit on a Linux desktop with one browser profile, the zip
 served from the same machine:
@@ -208,30 +193,23 @@ served from the same machine:
 | --- | --- |
 | Hosting | Static files only, over HTTPS (or from `localhost` during development). The worker script must be served from the same origin as the page, because browsers only start Web Workers from same-origin scripts. OPFS is only available in secure contexts; on plain HTTP the runtime falls back to memory. |
 | Download | 42 MB zip, on the first visit. The release server sends `Access-Control-Allow-Origin: *`, `ETag`, and `Last-Modified`, and answers a request carrying the `ETag` with `304 Not Modified`. Later visits load the zip from the browser's HTTP cache: in Chrome the second load took 80 ms and sent no request. |
-| Memory | In WebKit the page's process holds about 1.2 GB while the runtime starts, 1.1 GB once it is ready, and up to 1.4 GB during the warm-ups. See [Phones and tablets](#phones-and-tablets). |
+| Memory | In WebKit the page's process holds up to 1.3 GB while the runtime starts, 1.1 GB once it is ready, and up to 1.4 GB during the warm-ups. See [Phones and tablets](#phones-and-tablets). |
 | Browser features | WebAssembly, Web Workers, and `DecompressionStream('deflate-raw')`: Chrome and Edge 103+, Firefox 113+, Safari 16.4+. OPFS sync access handles are in the same versions. The worker uses `WebAssembly.instantiateStreaming` when the browser has it, which all of these versions do. |
 | HTTP headers | None. The runtime does not use `SharedArrayBuffer`, so the page does not need `Cross-Origin-Opener-Policy` or `Cross-Origin-Embedder-Policy`. |
 
 ### Phones and tablets
 
-Releases before v1.6.34 do not run in Safari on iPhone: Safari closes the page at
-"Starting the wasm VM", reloads it once, and then shows "A problem repeatedly occurred".
+v1.6.35 has been tested in Safari on iPhones, with the page loaded over HTTPS: the
+runtime starts, both warm-ups complete, and Apex runs. Use v1.6.34 or later; earlier
+releases use more memory, and Safari closes the page at "Starting the wasm VM".
+
 iOS closes a page that uses more memory than the system allows it, which is about
-1.55 GB on the iPhone this was reported from.
+1.55 GB on the iPhone it was measured on. Safari reloads a closed page once, and shows
+"A problem repeatedly occurred" when the reload is closed too.
 
-Releases from v1.6.34 on use less memory. None has been loaded on an iPhone yet. A build
-made while those changes were developed ran on an iPhone on 2026-12-06: the start, both
-warm-ups and an anonymous Apex run completed. That build used more WebAssembly memory
-than the releases do (595 MB after the warm-ups; v1.6.35 reaches 467 to 474 MB in
-WebKit on a Linux desktop). It ran only with both of these:
-
-- The page is loaded over HTTPS, so that OPFS is available and the databases are not in
-  WebAssembly memory.
-- aer's cache is on OPFS. With the cache in the worker's memory, Safari closed the page
-  near the end of the test warm-up. The cache was then in the worker's own OPFS
-  directory, which is what `?cache=temporary` selects now; the cache mount that keeps
-  its files between visits was written afterwards and has not been loaded on an iPhone
-  yet.
+Serve the page over HTTPS so that OPFS is available. Without OPFS the databases are in
+WebAssembly memory and aer's cache files are in the worker's JavaScript memory (see
+below), and both count toward the memory limit of the page.
 
 These are the highest memory figures of WebKit's page process in each stage of a first
 visit, in Playwright's WebKit (the engine Safari uses) on a Linux desktop:
@@ -265,8 +243,7 @@ With the runtime's defaults the page's process reached 1.45 to 1.6 GB.
 
 Without the cache mount (no OPFS, or `?cache=memory`), the cache files under `/cache`
 are held in the worker's JavaScript memory, and that memory counts toward the same
-limit: 30 MB after a first visit. The worker keeps one buffer of exactly the file's
-length for each cache file and gives the same buffer to the IndexedDB save.
+limit: 30 MB after a first visit.
 
 iPads were not tested.
 
@@ -277,7 +254,7 @@ site. The worker accepts these messages:
 
 | Message | Fields | What it does |
 | --- | --- | --- |
-| `init` | `zipUrl`, `cwd`, `cache` | Downloads the runtime, mounts OPFS, and starts the runtime. `cwd` is the working directory in the virtual file system. `cache` is optional: `'temporary'` or `'memory'` keeps aer's cache somewhere other than the cache mount. |
+| `init` | `zipUrl`, `cwd`, `cache`, `report` | Downloads the runtime, mounts OPFS, and starts the runtime. `cwd` is the working directory in the virtual file system. `cache` is optional: `'temporary'` or `'memory'` keeps aer's cache somewhere other than the cache mount. `report: true` sets `AER_WASM_GC_DEBUG=1` (see `?report=1` above). |
 | `run` | `id`, `request`, `files` | Writes `files`, then runs anonymous Apex through `aerExec`. |
 | `test` | `id`, `request`, `files` | Writes `files`, then runs `@IsTest` methods through `aerRunTests`. |
 
@@ -288,10 +265,9 @@ And sends these:
 | `type` | Fields | When |
 | --- | --- | --- |
 | `progress` | `stage`, `detail`, `zipBytes` | While the zip downloads (`detail` includes MB received), unpacks, and starts. The `extract` message, which follows the download, carries the size of the zip in `zipBytes`; the page states it in its footer. |
-| `ready` | `version`, `opfs`, `cache`, `events` | The runtime accepts requests. `events` is the version of the output events the runtime emits, or 0 when it has none (releases before v1.6.34). `opfs` is `{ mounted: true, path: '/tmp', handles: 64 }` or `{ mounted: false, reason: '...' }`. `cache` is `{ mode: 'persistent', files, bytes }`, where the counts are what earlier visits left, or `{ mode: 'temporary' or 'memory', reason: '...' }`. |
-| `event` | `id`, `event` | One piece of the output of the request with that `id`, with a type. Sent only by a runtime with output events; see [Output events](#output-events). |
-| `stdout` | `stream`, `line` | A line the runtime wrote to its standard output (`stream: 'stdout'`) or standard error (`stream: 'stderr'`). With a runtime that has output events these are diagnostics of the runtime itself: the `[memory/wasm]` lines of its memory allocator and what the Go runtime prints if it stops. A runtime without events also prints here the `System.debug` output and caught exceptions of test runs, when asked to (see Step 4), among its own lines. |
-| `debug` | `id`, `line` | One `System.debug` line from the `run` with that `id`, sent while it runs. Sent only for a runtime without output events; with events the line is an `apex.debug` event. |
+| `ready` | `version`, `opfs`, `cache`, `events` | The runtime accepts requests. `events` is the version of the output events the runtime emits. `opfs` is `{ mounted: true, path: '/tmp', handles: 64 }` or `{ mounted: false, reason: '...' }`. `cache` is `{ mode: 'persistent', files, bytes }`, where the counts are what earlier visits left, or `{ mode: 'temporary' or 'memory', reason: '...' }`. |
+| `event` | `id`, `event` | One piece of the output of the request with that `id`, with a type, sent while the request runs. See [Output events](#output-events). |
+| `stdout` | `stream`, `line` | A line the runtime wrote to its standard output (`stream: 'stdout'`) or standard error (`stream: 'stderr'`): diagnostics of the runtime itself, such as the `[memory/wasm]` lines of its memory allocator and what the Go runtime prints if it stops. |
 | `result` | `id`, `response` | The `run` with that `id` finished. |
 | `test-result` | `id`, `test` | One test method of the `test` with that `id` finished. |
 | `test-done` | `id`, `response` | The `test` with that `id` finished. |
@@ -299,11 +275,11 @@ And sends these:
 
 ### Output events
 
-From v1.6.34 on, the runtime can deliver each piece of a request's output as an
-object with a type, so that a page does not match text to find out what a line is.
-The worker asks the runtime whether it has events (`aerCapabilities()`), reports the
-answer in `ready.events`, and, when it does, adds `events: 1` and `requestId` to every
-request and forwards each event as an `event` message:
+The runtime delivers each piece of a request's output as an object with a type, so
+that a page does not match text to find out what a line is. The worker asks the runtime
+which version of events it emits (`aerCapabilities()`), reports it in `ready.events`,
+adds `events: 1` and `requestId` to every request, and forwards each event as an `event`
+message:
 
 ```json
 {
@@ -335,10 +311,7 @@ decisions belong on `type`, `code`, `test` and `data`. The full list of types an
 `data` fields is in aer's README under "Output events".
 
 The page's rule is `showsInOutput(event)` in `index.html`. Every event also goes to the
-runtime log with its type in front. With a release before v1.6.34, which has no events,
-the page falls back to `isRuntimeNoise(line)`, a list
-of text patterns for the lines that do not belong under the editor; that list is used
-for no runtime that has events.
+runtime log with its type in front.
 
 ## Step 2: Choose a runtime release
 
@@ -381,8 +354,8 @@ worker.onmessage = function (event) {
 	var m = event.data;
 	if (m.type === 'ready') {
 		// Enable the Run button.
-	} else if (m.type === 'debug' && m.id === runId) {
-		// Show m.line.
+	} else if (m.type === 'event' && m.id === runId && m.event.type === 'apex.debug') {
+		// Show m.event.text.
 	} else if (m.type === 'result' && m.id === runId) {
 		var r = m.response;
 		if (r.error) {
@@ -410,7 +383,7 @@ worker.onmessage = function (event) {
 | `apiVersion` | string | API version the anonymous block and its inline classes declare, for example `"62.0"`. |
 | `heapLimit` | string | Maximum Apex heap size. |
 | `sandbox` | boolean | Report the org as a sandbox (`Organization.IsSandbox`). |
-| `allExceptions` | boolean | Deliver every caught exception, with the class, method, and line that caught it: as `apex.exception.caught` events, or as `stdout` lines from a runtime without events. The same as `aer test --all-exceptions`. |
+| `allExceptions` | boolean | Deliver every caught exception, with the class, method, and line that caught it, as `apex.exception.caught` events. The same as `aer test --all-exceptions`. |
 
 ### Response fields
 
@@ -421,7 +394,7 @@ worker.onmessage = function (event) {
 | `exceptionMessage` | The uncaught exception, for example `System.AssertException: Assertion Failed: Expected 3 Accounts: Expected: 3, Actual: 2`. |
 | `exceptionStackTrace` | For example `AnonymousBlock: line 8, column 1`. |
 | `line`, `column` | Where the exception was thrown; `-1` when unknown. |
-| `logs` | All `System.debug` lines from the run, joined with newlines. The same lines also arrive one at a time as `debug` messages. |
+| `logs` | All `System.debug` lines from the run, joined with newlines. The same lines also arrive one at a time as `apex.debug` events. |
 | `error` | The request could not run at all, for example `another anonymous Apex execution is in progress`. |
 
 ### Behavior to plan for
@@ -611,16 +584,14 @@ Test request fields:
 | `filters` | string[] | Run only these tests, for example `["DiscountTest.applies_the_percentage"]`. |
 | `timezone`, `locale`, `currency` | string | The running user's settings. |
 | `sandbox` | boolean | Report the org as a sandbox. |
-| `verbose` | boolean | Deliver `System.debug` output from the test methods: as `apex.debug` events, or as `stdout` lines from a runtime without events. The same as `aer test --verbose`. |
-| `allExceptions` | boolean | Deliver every caught exception: as `apex.exception.caught` events, or as `stdout` lines from a runtime without events. The same as `aer test --all-exceptions`. |
+| `verbose` | boolean | Deliver `System.debug` output from the test methods as `apex.debug` events. The same as `aer test --verbose`. |
+| `allExceptions` | boolean | Deliver every caught exception as `apex.exception.caught` events. The same as `aer test --all-exceptions`. |
 
 - Treat `total: 0` as a failure. It means no test method ran, usually because the code
   does not compile; `error` then holds the compile error, followed by a `Tip:` paragraph
   about command-line flags that you can drop.
-- `event` messages carry the `id` of their request. `stdout` lines carry no `id`; with a
-  runtime that has no events, show them while a test request is running and treat them
-  as belonging to it, since only one request runs at a time. The sample hides output
-  during the run against the broken copy, where failures are expected.
+- `event` messages carry the `id` of their request. The sample hides output during the
+  run against the broken copy, where failures are expected.
 - A failed test's `errorMessage` has the assertion message on its first line and the
   stack trace after it.
 

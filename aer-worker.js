@@ -953,11 +953,8 @@ function exactFileBytes(bytes) {
 
 // schedulePersistWrite queues a save of the file at path to IndexedDB with
 // the contents it has now. The file and the save share one buffer of exactly
-// the file's length. The worker used to hold three copies of each cache file
-// until its save finished: the file in a buffer with spare capacity, a copy
-// made here, and a copy of that copy made for the save. The cache of a first
-// visit is 67 MB, the saves wait until the runtime is idle, and that memory
-// counts toward the limit at which a phone closes the page.
+// the file's length. The saves wait until the runtime is idle, and until then
+// the buffers count toward the limit at which a phone closes the page.
 //
 // The save is skipped when the file was written, renamed or removed after it
 // was queued: each of those queues its own save or delete.
@@ -1024,8 +1021,8 @@ var AER_CACHE_PREFIX = CACHE_ROOT + '/aer/';
 
 // loadPersistentCache reads the files saved in IndexedDB into memory. When
 // the cache is on OPFS, the copies of aer's cache that an earlier visit
-// saved there are deleted without being read: they are 67 MB after one
-// visit and the runtime would not look at them.
+// saved there are deleted without being read, since the runtime does not
+// use them.
 function loadPersistentCache() {
 	var skipAerCache = cacheMode !== 'memory';
 	return openCacheDB().then(function (db) {
@@ -1736,7 +1733,7 @@ function startRuntime(init) {
 		go.env = Object.assign({}, go.env || {}, runtimeEnv());
 		if (cacheDirEnv()) {
 			// aer's cache then goes to OPFS in place of /cache, which is
-			// held in this worker's memory: 67 MB after a first visit,
+			// held in this worker's memory: 30 MB after a first visit,
 			// plus the buffers a file passes through while it is written.
 			go.env.AER_CACHE_DIR = cacheDirEnv();
 		}

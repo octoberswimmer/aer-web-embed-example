@@ -272,7 +272,7 @@
 		}
 	];
 
-	// ?version=v1.6.20 loads another aer-dist release; ?wasmZip=/x.zip
+	// ?version=vX.Y.Z loads another aer-dist release; ?wasmZip=/x.zip
 	// loads a same-origin zip, for trying an unreleased runtime.
 	function runtimeZipUrl(search) {
 		var zip = /[?&]wasmZip=([^&]+)/.exec(String(search || ''));
@@ -468,9 +468,9 @@
 		return isMemoryAllocatorLine(line) ||
 			/^Apex parse cache:/.test(line) ||
 			/^\[wasmgc\] /.test(line) ||
-			// v1.6.20 prints "aer: building test databases on disk in ..."
-			// and later builds put the reason first: "aer: WebAssembly
-			// memory is limited to 4 GiB; building test databases ...".
+			// Some releases print "aer: building test databases on disk in ..."
+			// and others put the reason first: "aer: WebAssembly memory is
+			// limited to 4 GiB; building test databases ...".
 			/^aer: (?:[^;]*; )?building test databases on disk/.test(line) ||
 			/^Ran \d+ tests?:/.test(line) ||
 			/^FAIL \w+\.\w+: /.test(line) ||

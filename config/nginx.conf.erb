@@ -58,7 +58,7 @@ http {
 			try_files /index.html =404;
 		}
 
-		location ~ ^/(index\.html|aer-worker\.js|memory-limit\.html)$ {
+		location ~ ^/(index\.html|aer-worker\.js)$ {
 			add_header Cache-Control "no-cache";
 		}
 
@@ -66,14 +66,6 @@ http {
 		## ?wasmZip=/aer_local.zip. no-cache makes the browser check for a
 		## newer file on each load; an unchanged file is answered with 304.
 		location = /aer_local.zip {
-			add_header Cache-Control "no-cache";
-		}
-
-		## memory-limit.html compiles this file with
-		## WebAssembly.compileStreaming, which requires application/wasm.
-		location = /aer.wasm {
-			types { }
-			default_type application/wasm;
 			add_header Cache-Control "no-cache";
 		}
 
