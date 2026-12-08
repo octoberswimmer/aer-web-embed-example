@@ -12,9 +12,12 @@
  * before the request runs; a null content deletes the file.
  *
  * Messages to the page: progress, ready, error, stdout, and per request
- * debug + result (run) or test-result + test-done (test). ready carries the
- * runtime version and opfs, which says whether /tmp is on the browser's
- * origin private file system (see the OPFS section below).
+ * event, then result (run) or test-result + test-done (test). ready carries
+ * the runtime version, events (the version of the output events the runtime
+ * emits), opfs, which says whether /tmp is on the browser's origin private
+ * file system (see the OPFS section below), and cache, which says where
+ * aer's cache is kept. A runtime without events sends its System.debug lines
+ * of a run as debug messages instead.
  *
  * The fs shim, including the OPFS mount, is a port of the one in aer's VS
  * Code web extension worker (tools/aer-dap-client/src/extension.browser.ts).
