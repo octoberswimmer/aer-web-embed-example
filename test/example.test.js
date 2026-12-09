@@ -98,12 +98,12 @@ test('wires up the hooks the script expects', () => {
 
 test('starts its own worker and pins the latest stable release', () => {
 	assert.ok(html.includes("var WORKER_URL = 'aer-worker.js';"), 'page should start the worker served next to it');
-	assert.ok(html.includes("var AER_VERSION = 'v1.6.35';"), 'page should pin aer v1.6.35');
+	assert.ok(html.includes("var AER_VERSION = 'v1.6.36';"), 'page should pin aer v1.6.36');
 	const { runtimeZipUrl } = loadHelpers();
 	const url = (v) => `https://aer-web.octoberswimmer.com/releases/download/${v}/aer_web_wasm_${v}.zip`;
-	assert.equal(runtimeZipUrl(''), url('v1.6.35'));
+	assert.equal(runtimeZipUrl(''), url('v1.6.36'));
 	assert.equal(runtimeZipUrl('?version=v1.7.5'), url('v1.7.5'));
-	assert.equal(runtimeZipUrl('?version=..%2Fevil'), url('v1.6.35'), 'anything but a release tag falls back to the pin');
+	assert.equal(runtimeZipUrl('?version=..%2Fevil'), url('v1.6.36'), 'anything but a release tag falls back to the pin');
 	assert.equal(runtimeZipUrl('?wasmZip=%2Flocal.zip'), '/local.zip', 'a same-origin zip wins');
 });
 
